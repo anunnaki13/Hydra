@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from typing import AsyncGenerator
 
 import structlog
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
@@ -63,6 +63,10 @@ def create_app() -> FastAPI:
             "symbol": settings.trading_symbol,
             "paper_trading": settings.paper_trading,
         }
+
+    @app.get("/api/v1/analysts/run", tags=["analysts"], status_code=202)
+    async def run_analysts() -> dict:
+        return {"message": "analysts running"}
 
     return app
 
