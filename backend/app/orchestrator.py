@@ -5,7 +5,6 @@ from typing import Any
 
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
 
 from app.analysts.base import AnalystOutput
 from app.analysts.macro import MacroAnalyst
@@ -16,9 +15,6 @@ from app.data.bybit_client import BybitClient
 from app.data.macro_client import MacroClient
 from app.data.news_client import NewsClient
 from app.data.storage import (
-    get_latest_macro,
-    get_latest_ohlcv,
-    get_recent_news,
     save_news_items,
     upsert_funding_rate,
     upsert_macro_indicator,
@@ -29,6 +25,9 @@ from app.debate.moderator import DebateModerator, DebateResult
 from app.debate.risk_manager import RiskManager
 from app.debate.trader_agent import TradingDecision, TraderDecisionAgent
 from app.llm.router import LLMRouter
+from app.stats.indicators import calc_macd, calc_rsi
+from app.swarm.aggregator import SwarmSummary, aggregate_votes
+from app.swarm.swarm_analyzer import SwarmAnalyzer
 
 logger = structlog.get_logger(__name__)
 
@@ -45,18 +44,26 @@ class CycleOrchestrator:
         cycle_start = time.perf_counter()
         started_at = datetime.now(timezone.utc)
         step_timings: dict[str, float] = {}
-        cycle_record: TradingCycle | None = None
+        swarm_summary: SwarmSummary | None = None
 
         try:
-            # Step 1: Data refresh
+            # Step 1: Data refresh + swarm (run in parallel)
             t0 = time.perf_counter()
-            raw_data = await self._fetch_and_store_data(symbol)
+            raw_data, swarm_summary = await asyncio.gather(
+                self._fetch_and_store_data(symbol),
+                self._run_swarm_pre(symbol),
+            )
             step_timings["data_refresh_ms"] = round((time.perf_counter() - t0) * 1000)
-            logger.info("cycle.step1_done", symbol=symbol, ms=step_timings["data_refresh_ms"])
+            logger.info(
+                "cycle.step1_done",
+                symbol=symbol,
+                ms=step_timings["data_refresh_ms"],
+                swarm_dominant=swarm_summary.dominant_sentiment if swarm_summary else "unknown",
+            )
 
-            # Step 2: Run all analysts in parallel
+            # Step 2: Run all analysts in parallel (with swarm context for sentiment)
             t0 = time.perf_counter()
-            analyst_outputs = await self._run_analysts(symbol, raw_data)
+            analyst_outputs = await self._run_analysts(symbol, raw_data, swarm_summary)
             step_timings["analysts_ms"] = round((time.perf_counter() - t0) * 1000)
             logger.info("cycle.step2_done", analysts=len(analyst_outputs), ms=step_timings["analysts_ms"])
 
@@ -119,6 +126,7 @@ class CycleOrchestrator:
             decision=decision,
             debate_result=debate_result,
             analyst_outputs=analyst_outputs,
+            swarm_summary=swarm_summary,
             step_timings=step_timings,
             total_ms=total_ms,
         )
@@ -166,9 +174,45 @@ class CycleOrchestrator:
             self._bybit.get_ohlcv(symbol, "1d", limit=200),
         )
 
+    async def _run_swarm_pre(self, symbol: str) -> SwarmSummary | None:
+        # Build a lightweight market context from public ticker for the swarm.
+        # The full candle data isn't available yet, so we use a quick ticker call.
+        try:
+            ticker = await self._bybit.get_ticker(symbol)
+            candles_1h = await self._bybit.get_ohlcv(symbol, "1h", limit=50)
+            closes = [c["close"] for c in candles_1h]
+            macd_data = calc_macd(closes)
+            macd_signal = "bullish" if macd_data["histogram"] > 0 else "bearish"
+            rsi = calc_rsi(closes)
+            price_change = ticker.get("price_change_pct", 0.0)
+            trend = "up" if price_change > 1.0 else ("down" if price_change < -1.0 else "sideways")
+
+            market_context = {
+                "symbol": symbol,
+                "current_price": ticker.get("last_price", 0.0),
+                "price_change_24h_pct": price_change,
+                "rsi_1h": rsi,
+                "macd_signal": macd_signal,
+                "funding_rate": 0.0,
+                "top_news": [],
+                "trend": trend,
+            }
+
+            analyzer = SwarmAnalyzer(self._router)
+            votes = await analyzer.analyze(market_context)
+            return aggregate_votes(votes)
+        except Exception as exc:
+            logger.warning("cycle.swarm_pre_failed", error=str(exc))
+            return None
+
     async def _run_analysts(
-        self, symbol: str, raw_data: dict[str, Any]
+        self,
+        symbol: str,
+        raw_data: dict[str, Any],
+        swarm_summary: SwarmSummary | None = None,
     ) -> list[AnalystOutput]:
+        swarm_dict = swarm_summary.to_dict() if swarm_summary else {}
+
         context = {
             "symbol": symbol,
             "candles_1h": raw_data["candles_1h"],
@@ -177,7 +221,7 @@ class CycleOrchestrator:
             "funding_rate": raw_data["funding_rate"],
             "news_items": raw_data["news_items"],
             "macro_data": raw_data["macro_data"],
-            "swarm_summary": {},
+            "swarm_summary": swarm_dict,
         }
 
         technical = TechnicalAnalyst(self._router)
@@ -213,9 +257,11 @@ class CycleOrchestrator:
         decision: TradingDecision,
         debate_result: DebateResult,
         analyst_outputs: list[AnalystOutput],
+        swarm_summary: SwarmSummary | None,
         step_timings: dict[str, float],
         total_ms: int,
     ) -> None:
+        swarm_meta = swarm_summary.to_dict() if swarm_summary else {}
         cycle = TradingCycle(
             started_at=started_at,
             completed_at=datetime.now(timezone.utc),
@@ -233,12 +279,25 @@ class CycleOrchestrator:
                 "stop_loss_pct": decision.stop_loss_pct,
                 "take_profit_pct": decision.take_profit_pct,
                 "position_size_pct": decision.position_size_pct,
+                "swarm": swarm_meta,
             },
         )
         self._session.add(cycle)
         await self._session.flush()
 
         agent_logs = []
+
+        if swarm_summary:
+            agent_logs.append(
+                AuditLog(
+                    cycle_id=cycle.id,
+                    agent_name="swarm.analyzer",
+                    action="analyze",
+                    input_data={"symbol": symbol},
+                    output_data=swarm_meta,
+                    duration_ms=step_timings.get("data_refresh_ms"),
+                )
+            )
 
         for ao in analyst_outputs:
             agent_logs.append(
